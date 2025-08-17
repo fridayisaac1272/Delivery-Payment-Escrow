@@ -1,0 +1,505 @@
+(define-constant ERR_UNAUTHORIZED (err u100))
+(define-constant ERR_NOT_FOUND (err u101))
+(define-constant ERR_INVALID_STATE (err u102))
+(define-constant ERR_INSUFFICIENT_FUNDS (err u103))
+(define-constant ERR_ALREADY_EXISTS (err u104))
+(define-constant ERR_EXPIRED (err u105))
+(define-constant ERR_INVALID_AMOUNT (err u106))
+
+(define-constant CONTRACT_OWNER tx-sender)
+
+(define-data-var next-escrow-id uint u1)
+(define-data-var platform-fee-rate uint u250)
+
+(define-map escrows
+    uint
+    {
+        buyer: principal,
+        seller: principal,
+        amount: uint,
+        delivery-deadline: uint,
+        status: (string-ascii 20),
+        created-at: uint,
+        item-description: (string-ascii 500),
+    }
+)
+
+(define-map escrow-disputes
+    uint
+    {
+        initiated-by: principal,
+        reason: (string-ascii 500),
+        created-at: uint,
+        resolved: bool,
+    }
+)
+
+(define-map user-ratings
+    principal
+    {
+        total-score: uint,
+        total-transactions: uint,
+    }
+)
+
+(define-map seller-balances
+    principal
+    uint
+)
+
+(define-private (get-platform-fee (amount uint))
+    (/ (* amount (var-get platform-fee-rate)) u10000)
+)
+
+(define-private (transfer-stx
+        (amount uint)
+        (sender principal)
+        (recipient principal)
+    )
+    (stx-transfer? amount sender recipient)
+)
+
+(define-private (is-contract-owner)
+    (is-eq tx-sender CONTRACT_OWNER)
+)
+
+(define-private (is-buyer-or-seller (escrow-id uint))
+    (match (map-get? escrows escrow-id)
+        escrow-data (or
+            (is-eq tx-sender (get buyer escrow-data))
+            (is-eq tx-sender (get seller escrow-data))
+        )
+        false
+    )
+)
+
+(define-private (update-user-rating
+        (user principal)
+        (rating uint)
+    )
+    (let ((current-rating (default-to {
+            total-score: u0,
+            total-transactions: u0,
+        }
+            (map-get? user-ratings user)
+        )))
+        (map-set user-ratings user {
+            total-score: (+ (get total-score current-rating) rating),
+            total-transactions: (+ (get total-transactions current-rating) u1),
+        })
+    )
+)
+
+(define-private (calculate-average-rating (user principal))
+    (match (map-get? user-ratings user)
+        rating-data (if (> (get total-transactions rating-data) u0)
+            (/ (get total-score rating-data) (get total-transactions rating-data))
+            u0
+        )
+        u0
+    )
+)
+
+(define-public (create-escrow
+        (seller principal)
+        (delivery-deadline uint)
+        (item-description (string-ascii 500))
+    )
+    (let (
+            (escrow-id (var-get next-escrow-id))
+            (amount (stx-get-balance tx-sender))
+        )
+        (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+        (asserts! (> delivery-deadline stacks-block-height) ERR_INVALID_STATE)
+        (asserts! (not (is-eq tx-sender seller)) ERR_INVALID_STATE)
+
+        (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+
+        (map-set escrows escrow-id {
+            buyer: tx-sender,
+            seller: seller,
+            amount: amount,
+            delivery-deadline: delivery-deadline,
+            status: "pending",
+            created-at: stacks-block-height,
+            item-description: item-description,
+        })
+
+        (var-set next-escrow-id (+ escrow-id u1))
+        (ok escrow-id)
+    )
+)
+
+(define-public (accept-escrow (escrow-id uint))
+    (match (map-get? escrows escrow-id)
+        escrow-data (begin
+            (asserts! (is-eq tx-sender (get seller escrow-data)) ERR_UNAUTHORIZED)
+            (asserts! (is-eq (get status escrow-data) "pending")
+                ERR_INVALID_STATE
+            )
+
+            (map-set escrows escrow-id (merge escrow-data { status: "accepted" }))
+            (ok true)
+        )
+        ERR_NOT_FOUND
+    )
+)
+
+(define-public (mark-shipped (escrow-id uint))
+    (match (map-get? escrows escrow-id)
+        escrow-data (begin
+            (asserts! (is-eq tx-sender (get seller escrow-data)) ERR_UNAUTHORIZED)
+            (asserts! (is-eq (get status escrow-data) "accepted")
+                ERR_INVALID_STATE
+            )
+
+            (map-set escrows escrow-id (merge escrow-data { status: "shipped" }))
+            (ok true)
+        )
+        ERR_NOT_FOUND
+    )
+)
+
+(define-public (confirm-delivery
+        (escrow-id uint)
+        (seller-rating uint)
+    )
+    (match (map-get? escrows escrow-id)
+        escrow-data (let (
+                (amount (get amount escrow-data))
+                (platform-fee (get-platform-fee amount))
+                (seller-amount (- amount platform-fee))
+                (seller (get seller escrow-data))
+            )
+            (asserts! (is-eq tx-sender (get buyer escrow-data)) ERR_UNAUTHORIZED)
+            (asserts! (is-eq (get status escrow-data) "shipped")
+                ERR_INVALID_STATE
+            )
+            (asserts! (<= seller-rating u5) ERR_INVALID_STATE)
+            (asserts! (>= seller-rating u1) ERR_INVALID_STATE)
+
+            (try! (as-contract (stx-transfer? seller-amount tx-sender seller)))
+            (try! (as-contract (stx-transfer? platform-fee tx-sender CONTRACT_OWNER)))
+
+            (update-user-rating seller seller-rating)
+
+            (map-set escrows escrow-id
+                (merge escrow-data { status: "completed" })
+            )
+            (ok true)
+        )
+        ERR_NOT_FOUND
+    )
+)
+
+(define-public (initiate-dispute
+        (escrow-id uint)
+        (reason (string-ascii 500))
+    )
+    (match (map-get? escrows escrow-id)
+        escrow-data (begin
+            (asserts! (is-buyer-or-seller escrow-id) ERR_UNAUTHORIZED)
+            (asserts!
+                (or
+                    (is-eq (get status escrow-data) "accepted")
+                    (is-eq (get status escrow-data) "shipped")
+                )
+                ERR_INVALID_STATE
+            )
+            (asserts! (is-none (map-get? escrow-disputes escrow-id))
+                ERR_ALREADY_EXISTS
+            )
+
+            (map-set escrow-disputes escrow-id {
+                initiated-by: tx-sender,
+                reason: reason,
+                created-at: stacks-block-height,
+                resolved: false,
+            })
+
+            (map-set escrows escrow-id (merge escrow-data { status: "disputed" }))
+            (ok true)
+        )
+        ERR_NOT_FOUND
+    )
+)
+
+(define-public (resolve-dispute
+        (escrow-id uint)
+        (refund-buyer bool)
+    )
+    (match (map-get? escrows escrow-id)
+        escrow-data (match (map-get? escrow-disputes escrow-id)
+            dispute-data (let (
+                    (amount (get amount escrow-data))
+                    (buyer (get buyer escrow-data))
+                    (seller (get seller escrow-data))
+                )
+                (asserts! (is-contract-owner) ERR_UNAUTHORIZED)
+                (asserts! (is-eq (get status escrow-data) "disputed")
+                    ERR_INVALID_STATE
+                )
+                (asserts! (not (get resolved dispute-data)) ERR_INVALID_STATE)
+
+                (if refund-buyer
+                    (try! (as-contract (stx-transfer? amount tx-sender buyer)))
+                    (try! (as-contract (stx-transfer? amount tx-sender seller)))
+                )
+
+                (map-set escrow-disputes escrow-id
+                    (merge dispute-data { resolved: true })
+                )
+
+                (map-set escrows escrow-id
+                    (merge escrow-data { status: "resolved" })
+                )
+                (ok true)
+            )
+            ERR_NOT_FOUND
+        )
+        ERR_NOT_FOUND
+    )
+)
+
+(define-public (cancel-escrow (escrow-id uint))
+    (match (map-get? escrows escrow-id)
+        escrow-data (let (
+                (amount (get amount escrow-data))
+                (buyer (get buyer escrow-data))
+            )
+            (asserts! (is-eq tx-sender buyer) ERR_UNAUTHORIZED)
+            (asserts! (is-eq (get status escrow-data) "pending")
+                ERR_INVALID_STATE
+            )
+
+            (try! (as-contract (stx-transfer? amount tx-sender buyer)))
+
+            (map-set escrows escrow-id
+                (merge escrow-data { status: "cancelled" })
+            )
+            (ok true)
+        )
+        ERR_NOT_FOUND
+    )
+)
+
+(define-public (auto-release-expired (escrow-id uint))
+    (match (map-get? escrows escrow-id)
+        escrow-data (let (
+                (amount (get amount escrow-data))
+                (buyer (get buyer escrow-data))
+                (deadline (get delivery-deadline escrow-data))
+            )
+            (asserts! (> stacks-block-height deadline) ERR_INVALID_STATE)
+            (asserts! (is-eq (get status escrow-data) "shipped")
+                ERR_INVALID_STATE
+            )
+
+            (try! (as-contract (stx-transfer? amount tx-sender buyer)))
+
+            (map-set escrows escrow-id (merge escrow-data { status: "expired" }))
+            (ok true)
+        )
+        ERR_NOT_FOUND
+    )
+)
+
+(define-public (update-platform-fee (new-rate uint))
+    (begin
+        (asserts! (is-contract-owner) ERR_UNAUTHORIZED)
+        (asserts! (<= new-rate u1000) ERR_INVALID_STATE)
+        (var-set platform-fee-rate new-rate)
+        (ok true)
+    )
+)
+
+(define-public (withdraw-seller-balance)
+    (let ((balance (default-to u0 (map-get? seller-balances tx-sender))))
+        (asserts! (> balance u0) ERR_INSUFFICIENT_FUNDS)
+
+        (try! (stx-transfer? balance (as-contract tx-sender) tx-sender))
+        (map-delete seller-balances tx-sender)
+        (ok balance)
+    )
+)
+
+(define-public (emergency-withdraw (escrow-id uint))
+    (match (map-get? escrows escrow-id)
+        escrow-data (let (
+                (amount (get amount escrow-data))
+                (buyer (get buyer escrow-data))
+            )
+            (asserts! (is-contract-owner) ERR_UNAUTHORIZED)
+            (asserts! (not (is-eq (get status escrow-data) "completed"))
+                ERR_INVALID_STATE
+            )
+
+            (try! (as-contract (stx-transfer? amount tx-sender buyer)))
+
+            (map-set escrows escrow-id
+                (merge escrow-data { status: "emergency_withdrawn" })
+            )
+            (ok true)
+        )
+        ERR_NOT_FOUND
+    )
+)
+
+(define-read-only (get-escrow (escrow-id uint))
+    (map-get? escrows escrow-id)
+)
+
+(define-read-only (get-dispute (escrow-id uint))
+    (map-get? escrow-disputes escrow-id)
+)
+
+(define-read-only (get-user-rating (user principal))
+    (calculate-average-rating user)
+)
+
+(define-read-only (get-user-stats (user principal))
+    (map-get? user-ratings user)
+)
+
+(define-read-only (get-platform-fee-rate)
+    (var-get platform-fee-rate)
+)
+
+(define-read-only (get-next-escrow-id)
+    (var-get next-escrow-id)
+)
+
+(define-read-only (get-seller-balance (seller principal))
+    (default-to u0 (map-get? seller-balances seller))
+)
+
+(define-read-only (is-escrow-expired (escrow-id uint))
+    (match (map-get? escrows escrow-id)
+        escrow-data (> stacks-block-height (get delivery-deadline escrow-data))
+        false
+    )
+)
+
+(define-read-only (can-auto-release (escrow-id uint))
+    (match (map-get? escrows escrow-id)
+        escrow-data (and
+            (> stacks-block-height (get delivery-deadline escrow-data))
+            (is-eq (get status escrow-data) "shipped")
+        )
+        false
+    )
+)
+
+(define-read-only (get-escrow-value (escrow-id uint))
+    (match (map-get? escrows escrow-id)
+        escrow-data (some (get amount escrow-data))
+        none
+    )
+)
+
+(define-read-only (calculate-platform-fee (amount uint))
+    (get-platform-fee amount)
+)
+
+(define-read-only (get-contract-balance)
+    (stx-get-balance (as-contract tx-sender))
+)
+
+(define-public (rate-transaction
+        (escrow-id uint)
+        (other-party principal)
+        (rating uint)
+    )
+    (match (map-get? escrows escrow-id)
+        escrow-data (begin
+            (asserts! (is-buyer-or-seller escrow-id) ERR_UNAUTHORIZED)
+            (asserts! (is-eq (get status escrow-data) "completed")
+                ERR_INVALID_STATE
+            )
+            (asserts! (<= rating u5) ERR_INVALID_STATE)
+            (asserts! (>= rating u1) ERR_INVALID_STATE)
+            (asserts!
+                (or
+                    (is-eq other-party (get buyer escrow-data))
+                    (is-eq other-party (get seller escrow-data))
+                )
+                ERR_UNAUTHORIZED
+            )
+            (asserts! (not (is-eq tx-sender other-party)) ERR_INVALID_STATE)
+
+            (update-user-rating other-party rating)
+            (ok true)
+        )
+        ERR_NOT_FOUND
+    )
+)
+
+(define-public (extend-deadline
+        (escrow-id uint)
+        (new-deadline uint)
+    )
+    (match (map-get? escrows escrow-id)
+        escrow-data (begin
+            (asserts! (is-eq tx-sender (get seller escrow-data)) ERR_UNAUTHORIZED)
+            (asserts!
+                (or
+                    (is-eq (get status escrow-data) "accepted")
+                    (is-eq (get status escrow-data) "shipped")
+                )
+                ERR_INVALID_STATE
+            )
+            (asserts! (> new-deadline (get delivery-deadline escrow-data))
+                ERR_INVALID_STATE
+            )
+
+            (map-set escrows escrow-id
+                (merge escrow-data { delivery-deadline: new-deadline })
+            )
+            (ok true)
+        )
+        ERR_NOT_FOUND
+    )
+)
+
+(define-public (partial-refund
+        (escrow-id uint)
+        (refund-amount uint)
+    )
+    (match (map-get? escrows escrow-id)
+        escrow-data (let (
+                (total-amount (get amount escrow-data))
+                (buyer (get buyer escrow-data))
+                (remaining-amount (- total-amount refund-amount))
+            )
+            (asserts! (is-contract-owner) ERR_UNAUTHORIZED)
+            (asserts! (not (is-eq (get status escrow-data) "completed"))
+                ERR_INVALID_STATE
+            )
+            (asserts! (< refund-amount total-amount) ERR_INVALID_AMOUNT)
+
+            (try! (as-contract (stx-transfer? refund-amount tx-sender buyer)))
+
+            (map-set escrows escrow-id
+                (merge escrow-data { amount: remaining-amount })
+            )
+            (ok true)
+        )
+        ERR_NOT_FOUND
+    )
+)
+
+(define-read-only (get-escrow-summary (escrow-id uint))
+    (match (map-get? escrows escrow-id)
+        escrow-data (some {
+            escrow-id: escrow-id,
+            buyer: (get buyer escrow-data),
+            seller: (get seller escrow-data),
+            amount: (get amount escrow-data),
+            status: (get status escrow-data),
+            delivery-deadline: (get delivery-deadline escrow-data),
+            is-expired: (> stacks-block-height (get delivery-deadline escrow-data)),
+            platform-fee: (get-platform-fee (get amount escrow-data)),
+        })
+        none
+    )
+)
