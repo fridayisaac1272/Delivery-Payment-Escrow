@@ -5,6 +5,9 @@
 (define-constant ERR_ALREADY_EXISTS (err u104))
 (define-constant ERR_EXPIRED (err u105))
 (define-constant ERR_INVALID_AMOUNT (err u106))
+(define-constant ERR_INVALID_THRESHOLD (err u107))
+(define-constant ERR_ALREADY_APPROVED (err u108))
+(define-constant ERR_NOT_APPROVER (err u109))
 
 (define-constant CONTRACT_OWNER tx-sender)
 
@@ -45,6 +48,23 @@
 (define-map seller-balances
     principal
     uint
+)
+
+(define-map multisig-escrows
+    uint
+    {
+        approvers: (list 10 principal),
+        required-approvals: uint,
+        current-approvals: uint,
+    }
+)
+
+(define-map escrow-approvals
+    {
+        escrow-id: uint,
+        approver: principal,
+    }
+    bool
 )
 
 (define-private (get-platform-fee (amount uint))
@@ -130,6 +150,48 @@
     )
 )
 
+(define-public (create-multisig-escrow
+        (seller principal)
+        (delivery-deadline uint)
+        (item-description (string-ascii 500))
+        (approvers (list 10 principal))
+        (required-approvals uint)
+    )
+    (let (
+            (escrow-id (var-get next-escrow-id))
+            (amount (stx-get-balance tx-sender))
+            (approver-count (len approvers))
+        )
+        (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+        (asserts! (> delivery-deadline stacks-block-height) ERR_INVALID_STATE)
+        (asserts! (not (is-eq tx-sender seller)) ERR_INVALID_STATE)
+        (asserts! (> approver-count u0) ERR_INVALID_THRESHOLD)
+        (asserts! (<= required-approvals approver-count) ERR_INVALID_THRESHOLD)
+        (asserts! (> required-approvals u0) ERR_INVALID_THRESHOLD)
+
+        (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+
+        (map-set escrows escrow-id {
+            buyer: tx-sender,
+            seller: seller,
+            amount: amount,
+            delivery-deadline: delivery-deadline,
+            status: "multisig",
+            created-at: stacks-block-height,
+            item-description: item-description,
+        })
+
+        (map-set multisig-escrows escrow-id {
+            approvers: approvers,
+            required-approvals: required-approvals,
+            current-approvals: u0,
+        })
+
+        (var-set next-escrow-id (+ escrow-id u1))
+        (ok escrow-id)
+    )
+)
+
 (define-public (accept-escrow (escrow-id uint))
     (match (map-get? escrows escrow-id)
         escrow-data (begin
@@ -139,6 +201,67 @@
             )
 
             (map-set escrows escrow-id (merge escrow-data { status: "accepted" }))
+            (ok true)
+        )
+        ERR_NOT_FOUND
+    )
+)
+
+(define-public (approve-multisig-release (escrow-id uint))
+    (match (map-get? escrows escrow-id)
+        escrow-data (match (map-get? multisig-escrows escrow-id)
+            multisig-data (let (
+                    (approval-key {
+                        escrow-id: escrow-id,
+                        approver: tx-sender,
+                    })
+                    (approvers (get approvers multisig-data))
+                    (required-approvals (get required-approvals multisig-data))
+                    (current-approvals (get current-approvals multisig-data))
+                )
+                (asserts! (is-eq (get status escrow-data) "multisig")
+                    ERR_INVALID_STATE
+                )
+                (asserts! (is-some (index-of approvers tx-sender))
+                    ERR_NOT_APPROVER
+                )
+                (asserts! (is-none (map-get? escrow-approvals approval-key))
+                    ERR_ALREADY_APPROVED
+                )
+
+                (map-set escrow-approvals approval-key true)
+                (let ((new-approval-count (+ current-approvals u1)))
+                    (map-set multisig-escrows escrow-id
+                        (merge multisig-data { current-approvals: new-approval-count })
+                    )
+
+                    (if (>= new-approval-count required-approvals)
+                        (try! (execute-multisig-release escrow-id))
+                        false
+                    )
+                    (ok true)
+                )
+            )
+            ERR_NOT_FOUND
+        )
+        ERR_NOT_FOUND
+    )
+)
+
+(define-private (execute-multisig-release (escrow-id uint))
+    (match (map-get? escrows escrow-id)
+        escrow-data (let (
+                (amount (get amount escrow-data))
+                (platform-fee (get-platform-fee amount))
+                (seller-amount (- amount platform-fee))
+                (seller (get seller escrow-data))
+            )
+            (try! (as-contract (stx-transfer? seller-amount tx-sender seller)))
+            (try! (as-contract (stx-transfer? platform-fee tx-sender CONTRACT_OWNER)))
+
+            (map-set escrows escrow-id
+                (merge escrow-data { status: "completed" })
+            )
             (ok true)
         )
         ERR_NOT_FOUND
@@ -501,5 +624,43 @@
             platform-fee: (get-platform-fee (get amount escrow-data)),
         })
         none
+    )
+)
+
+(define-read-only (get-multisig-info (escrow-id uint))
+    (map-get? multisig-escrows escrow-id)
+)
+
+(define-read-only (has-approved
+        (escrow-id uint)
+        (approver principal)
+    )
+    (is-some (map-get? escrow-approvals {
+        escrow-id: escrow-id,
+        approver: approver,
+    }))
+)
+
+(define-read-only (get-multisig-progress (escrow-id uint))
+    (match (map-get? multisig-escrows escrow-id)
+        multisig-data (some {
+            current-approvals: (get current-approvals multisig-data),
+            required-approvals: (get required-approvals multisig-data),
+            approvers: (get approvers multisig-data),
+            is-ready: (>= (get current-approvals multisig-data)
+                (get required-approvals multisig-data)
+            ),
+        })
+        none
+    )
+)
+
+(define-read-only (is-valid-approver
+        (escrow-id uint)
+        (approver principal)
+    )
+    (match (map-get? multisig-escrows escrow-id)
+        multisig-data (is-some (index-of (get approvers multisig-data) approver))
+        false
     )
 )
