@@ -150,6 +150,38 @@
     )
 )
 
+(define-public (create-escrow-with-amount
+        (seller principal)
+        (delivery-deadline uint)
+        (item-description (string-ascii 500))
+        (amount uint)
+    )
+    (let (
+            (escrow-id (var-get next-escrow-id))
+            (balance (stx-get-balance tx-sender))
+        )
+        (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+        (asserts! (<= amount balance) ERR_INSUFFICIENT_FUNDS)
+        (asserts! (> delivery-deadline stacks-block-height) ERR_INVALID_STATE)
+        (asserts! (not (is-eq tx-sender seller)) ERR_INVALID_STATE)
+
+        (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+
+        (map-set escrows escrow-id {
+            buyer: tx-sender,
+            seller: seller,
+            amount: amount,
+            delivery-deadline: delivery-deadline,
+            status: "pending",
+            created-at: stacks-block-height,
+            item-description: item-description,
+        })
+
+        (var-set next-escrow-id (+ escrow-id u1))
+        (ok escrow-id)
+    )
+)
+
 (define-public (create-multisig-escrow
         (seller principal)
         (delivery-deadline uint)
