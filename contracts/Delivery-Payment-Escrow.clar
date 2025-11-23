@@ -37,6 +37,15 @@
     }
 )
 
+(define-map escrow-activity
+    uint
+    {
+        last-status: (string-ascii 20),
+        last-updated-at: uint,
+        last-updated-by: principal,
+    }
+)
+
 (define-map user-ratings
     principal
     {
@@ -110,6 +119,18 @@
     )
 )
 
+(define-private (set-escrow-activity
+        (escrow-id uint)
+        (status (string-ascii 20))
+        (actor principal)
+    )
+    (map-set escrow-activity escrow-id {
+        last-status: status,
+        last-updated-at: stacks-block-height,
+        last-updated-by: actor,
+    })
+)
+
 (define-private (calculate-average-rating (user principal))
     (match (map-get? user-ratings user)
         rating-data (if (> (get total-transactions rating-data) u0)
@@ -145,6 +166,8 @@
             item-description: item-description,
         })
 
+        (set-escrow-activity escrow-id "pending" tx-sender)
+
         (var-set next-escrow-id (+ escrow-id u1))
         (ok escrow-id)
     )
@@ -176,6 +199,8 @@
             created-at: stacks-block-height,
             item-description: item-description,
         })
+
+        (set-escrow-activity escrow-id "pending" tx-sender)
 
         (var-set next-escrow-id (+ escrow-id u1))
         (ok escrow-id)
@@ -213,6 +238,8 @@
             item-description: item-description,
         })
 
+        (set-escrow-activity escrow-id "multisig" tx-sender)
+
         (map-set multisig-escrows escrow-id {
             approvers: approvers,
             required-approvals: required-approvals,
@@ -233,6 +260,7 @@
             )
 
             (map-set escrows escrow-id (merge escrow-data { status: "accepted" }))
+            (set-escrow-activity escrow-id "accepted" tx-sender)
             (ok true)
         )
         ERR_NOT_FOUND
@@ -294,6 +322,7 @@
             (map-set escrows escrow-id
                 (merge escrow-data { status: "completed" })
             )
+            (set-escrow-activity escrow-id "completed" tx-sender)
             (ok true)
         )
         ERR_NOT_FOUND
@@ -309,6 +338,7 @@
             )
 
             (map-set escrows escrow-id (merge escrow-data { status: "shipped" }))
+            (set-escrow-activity escrow-id "shipped" tx-sender)
             (ok true)
         )
         ERR_NOT_FOUND
@@ -341,6 +371,7 @@
             (map-set escrows escrow-id
                 (merge escrow-data { status: "completed" })
             )
+            (set-escrow-activity escrow-id "completed" tx-sender)
             (ok true)
         )
         ERR_NOT_FOUND
@@ -373,6 +404,7 @@
             })
 
             (map-set escrows escrow-id (merge escrow-data { status: "disputed" }))
+            (set-escrow-activity escrow-id "disputed" tx-sender)
             (ok true)
         )
         ERR_NOT_FOUND
@@ -408,6 +440,7 @@
                 (map-set escrows escrow-id
                     (merge escrow-data { status: "resolved" })
                 )
+                (set-escrow-activity escrow-id "resolved" tx-sender)
                 (ok true)
             )
             ERR_NOT_FOUND
@@ -432,6 +465,7 @@
             (map-set escrows escrow-id
                 (merge escrow-data { status: "cancelled" })
             )
+            (set-escrow-activity escrow-id "cancelled" tx-sender)
             (ok true)
         )
         ERR_NOT_FOUND
@@ -453,6 +487,7 @@
             (try! (as-contract (stx-transfer? amount tx-sender buyer)))
 
             (map-set escrows escrow-id (merge escrow-data { status: "expired" }))
+            (set-escrow-activity escrow-id "expired" tx-sender)
             (ok true)
         )
         ERR_NOT_FOUND
@@ -494,6 +529,7 @@
             (map-set escrows escrow-id
                 (merge escrow-data { status: "emergency_withdrawn" })
             )
+            (set-escrow-activity escrow-id "emergency_withdrawn" tx-sender)
             (ok true)
         )
         ERR_NOT_FOUND
@@ -610,6 +646,7 @@
             (map-set escrows escrow-id
                 (merge escrow-data { delivery-deadline: new-deadline })
             )
+            (set-escrow-activity escrow-id (get status escrow-data) tx-sender)
             (ok true)
         )
         ERR_NOT_FOUND
@@ -637,6 +674,7 @@
             (map-set escrows escrow-id
                 (merge escrow-data { amount: remaining-amount })
             )
+            (set-escrow-activity escrow-id (get status escrow-data) tx-sender)
             (ok true)
         )
         ERR_NOT_FOUND
@@ -661,6 +699,10 @@
 
 (define-read-only (get-multisig-info (escrow-id uint))
     (map-get? multisig-escrows escrow-id)
+)
+
+(define-read-only (get-escrow-activity (escrow-id uint))
+    (map-get? escrow-activity escrow-id)
 )
 
 (define-read-only (has-approved
